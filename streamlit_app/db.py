@@ -12,6 +12,7 @@ import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import OperationalError
 
 load_dotenv()
 
@@ -38,12 +39,34 @@ def get_engine():
     url = _database_url()
     if url.startswith("postgresql://") and "+psycopg2" not in url:
         url = url.replace("postgresql://", "postgresql+psycopg2://", 1)
-    return create_engine(url, pool_pre_ping=True)
+    # Community Cloud is a remote client, so always require TLS for the
+    # Supabase connection.  pool_recycle prevents its pooler from handing us
+    # an idle connection that Supavisor has already closed.
+    return create_engine(
+        url,
+        pool_pre_ping=True,
+        pool_recycle=300,
+        connect_args={"sslmode": "require"},
+    )
 
 
 def _query(sql: str, params: dict | None = None) -> pd.DataFrame:
-    with get_engine().connect() as conn:
-        return pd.read_sql(text(sql), conn, params=params or {})
+    try:
+        with get_engine().connect() as conn:
+            return pd.read_sql(text(sql), conn, params=params or {})
+    except OperationalError:
+        # Do not expose the driver exception: it can include the DATABASE_URL
+        # (and its password).  Cloud-hosted tracebacks are redacted anyway, so
+        # provide the deployer with an actionable recovery path instead.
+        get_engine.clear()
+        st.error(
+            "The reporting database could not be reached. In Streamlit "
+            "Community Cloud, update the `DATABASE_URL` secret with the "
+            "Supabase **Session pooler** connection string, URL-encode any "
+            "special characters in its "
+            "password, then reboot the app."
+        )
+        st.stop()
 
 
 # ---------------------------------------------------------------------------
